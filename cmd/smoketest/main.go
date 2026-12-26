@@ -2,8 +2,9 @@
 // OTel Collector) is wired up correctly. Run `make up` then `make smoke`.
 //
 // It is intentionally noisy: every dependency emits an info log on success so
-// a partial failure is immediately obvious. The smoketest also creates the
-// PLAZA_EVENTS JetStream stream, exercising the EnsureStream code path.
+// a partial failure is immediately obvious. The smoketest also declares the
+// JetStream streams (PLAZA_EVENTS and PLAZA_FEDERATION) through
+// events.EnsureStreams, the same call every service makes at startup.
 package main
 
 import (
@@ -13,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
 	"go.uber.org/zap"
 
 	"github.com/kenny0302/plaza/pkg/config"
+	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/pkg/logger"
 	"github.com/kenny0302/plaza/pkg/natsbus"
 	"github.com/kenny0302/plaza/pkg/pgxdb"
@@ -97,20 +98,17 @@ func main() {
 	defer nc.Close()
 	lg.Info("nats ok", zap.String("server", nc.ConnectedUrl()))
 
-	stream, err := natsbus.EnsureStream(ctx, js, jetstream.StreamConfig{
-		Name:        "PLAZA_EVENTS",
-		Description: "Plaza domain events (post.*, social.*)",
-		Subjects:    []string{"post.>", "social.>"},
-		Retention:   jetstream.LimitsPolicy,
-		Storage:     jetstream.FileStorage,
-		MaxAge:      7 * 24 * time.Hour,
-		MaxBytes:    10 * 1024 * 1024 * 1024,
-		Replicas:    1,
-	})
-	if err != nil {
-		lg.Fatal("ensure stream", zap.Error(err))
+	if err := events.EnsureStreams(ctx, js); err != nil {
+		lg.Fatal("ensure streams", zap.Error(err))
 	}
-	info, _ := stream.Info(ctx)
+	stream, err := js.Stream(ctx, events.StreamEvents)
+	if err != nil {
+		lg.Fatal("lookup stream", zap.Error(err))
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		lg.Fatal("stream info", zap.Error(err))
+	}
 	lg.Info("jetstream stream ready",
 		zap.String("name", info.Config.Name),
 		zap.Strings("subjects", info.Config.Subjects),

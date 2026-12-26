@@ -1,12 +1,9 @@
-// Package natsbus wraps NATS + JetStream setup. Provides Connect for a
-// resilient client (infinite reconnect) and EnsureStream for declarative
-// stream provisioning — idempotent create-or-update so services can own their
-// stream config in code.
+// Package natsbus opens the NATS connection: a resilient client (infinite
+// reconnect) plus its JetStream context. Streams, subjects and consumers are
+// declared in pkg/events.
 package natsbus
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -46,20 +43,4 @@ func Connect(cfg Config) (*nats.Conn, jetstream.JetStream, error) {
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return nc, js, nil
-}
-
-// EnsureStream creates the stream if missing, otherwise updates it to match
-// the given config. Returns the live Stream handle.
-func EnsureStream(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig) (jetstream.Stream, error) {
-	s, err := js.Stream(ctx, cfg.Name)
-	if err != nil {
-		if errors.Is(err, jetstream.ErrStreamNotFound) {
-			return js.CreateStream(ctx, cfg)
-		}
-		return nil, fmt.Errorf("lookup stream %q: %w", cfg.Name, err)
-	}
-	if _, err := js.UpdateStream(ctx, cfg); err != nil {
-		return nil, fmt.Errorf("update stream %q: %w", cfg.Name, err)
-	}
-	return s, nil
 }
