@@ -359,7 +359,7 @@ Plaza v0.1 只實作 Push，把 hybrid 留為 ADR-005 future work。
 | RPC | 描述 |
 | --- | --- |
 | `GetHome(user_id, cursor, limit)` → posts[] | Cursor = score (timestamp) |
-| `GetUser(user_id, ...)` | |
+| `GetUser(user_id, ...)` | 只回傳 `public` 與 `unlisted`（請求不帶 viewer，`followers` 貼文只會出現在 followers 的 home） |
 | `GetPublic(...)` | |
 
 **Cache Miss 策略**：若 ZSET 不存在（新 user 或 Redis 重建），rebuild from PG (`SELECT FROM posts WHERE actor_id IN followees`)，回灌 Redis。
@@ -1169,7 +1169,9 @@ plaza/
 │   ├── config/                      ← envconfig 泛型 loader
 │   ├── pgxdb/                       ← pgxpool + otelpgx
 │   ├── rediscli/                    ← go-redis + OTel instrumentation
-│   ├── natsbus/                     ← NATS + JetStream 助手
+│   ├── natsbus/                     ← NATS 連線
+│   ├── events/                      ← 事件目錄、outbox Emit/Relay、stream 宣告、consumer Router
+│   ├── lifecycle/                   ← 各服務共用的啟動、監督與關閉流程
 │   └── httpsig/                     ← (M3) HTTP Signature 簽 / 驗
 ├── deploy/
 │   ├── charts/plaza-service/        ← 共用 Helm chart

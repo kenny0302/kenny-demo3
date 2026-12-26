@@ -82,6 +82,13 @@ go run ./services/api-gateway/cmd/api-gateway &  # :8080 (REST)
 # Federation (needs FEDERATION_DOMAIN + BASE_URL):
 export PLAZA_FEDERATION_DOMAIN=plaza.localhost
 export PLAZA_BASE_URL=http://plaza.localhost:8081
+# federation-svc only talks to remote servers over https at public addresses:
+# that covers fetching actor documents, delivering to inboxes, and which inbox
+# URLs it accepts at all. HTTP(S)_PROXY is ignored in this mode.
+# To federate with a peer on http or on localhost, dev only:
+# export PLAZA_FED_FETCH_ALLOW_INSECURE=true
+# The inbox answers 401 unless the request's Host is the host of BASE_URL or
+# FEDERATION_DOMAIN, so a reverse proxy in front must pass Host through.
 go run ./services/federation-svc/cmd/federation-svc &  # :8081 (HTTP)
 
 # 5. Smoke test
@@ -97,9 +104,10 @@ k6 run -e BASE_URL=http://localhost:8080 test/k6/smoke.js
 ├── pkg/                            ── shared libs
 │   ├── apub/                       ── ActivityPub JSON-LD models
 │   ├── httpsig/                    ── HTTP Signature sign + verify (tested)
-│   ├── outbox/                     ── transactional outbox relay
+│   ├── events/                     ── domain event catalog, outbox Emit + Relay, JetStream streams, typed consumer Router (tested against an embedded NATS)
+│   ├── lifecycle/                  ── how every binary starts, supervises its processes and shuts down (tested)
 │   ├── grpcsrv/  grpccli/          ── OTel-instrumented gRPC plumbing
-│   ├── pgxdb/  rediscli/  natsbus/ ── client wrappers w/ tracing + ping-on-startup
+│   ├── pgxdb/  rediscli/  natsbus/ ── client connections w/ tracing + ping-on-startup
 │   ├── config/                     ── envconfig generic loader
 │   ├── logger/                     ── zap + auto trace_id injection
 │   └── tracer/                     ── OTel SDK setup
