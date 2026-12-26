@@ -7,10 +7,12 @@
 //   - https://datatracker.ietf.org/doc/html/draft-cavage-http-signatures-12
 //
 // Scope:
-//   Sign: outbound POSTs (Activity delivery) and GETs (fetching remote
-//   actor docs from authenticated servers).
-//   Verify: inbound POSTs to /inbox. The caller supplies a KeyResolver
-//   that fetches the remote actor's public key by keyId.
+//
+//	Sign: outbound POSTs (Activity delivery). It can sign a bodiless
+//	request as well, but Plaza does not sign its fetches of remote actor
+//	documents.
+//	Verify: inbound POSTs to /inbox. The caller supplies a function that
+//	returns the signer's public key (PEM) for the signature's keyId.
 package httpsig
 
 import (
@@ -23,11 +25,22 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
+)
+
+// Accepted RSA key sizes, in bits of modulus.
+//
+// The key comes from whoever sends the request, and the cost of verifying
+// grows with its size: a megabit modulus keeps one CPU busy for seconds per
+// request. 8192 bits is beyond anything a Fediverse server generates (2048
+// and 4096 are what is in use). Below 2048 bits RSA is no longer considered
+// secure, and no current implementation issues such keys.
+const (
+	MinKeyBits = 2048
+	MaxKeyBits = 8192
 )
 
 // Standard headers signed for inbox POSTs.
@@ -67,27 +80,52 @@ func Sign(req *http.Request, keyID string, priv *rsa.PrivateKey, body []byte) er
 	return nil
 }
 
-// KeyResolver looks up a public key (PEM) by its keyId URL. The keyId is
-// supplied by the signer and typically resolves to an Actor doc whose
-// publicKey.publicKeyPem is the value we want.
-type KeyResolver func(ctx interface{ Done() <-chan struct{} }, keyID string) (string, error)
-
 // VerifyOptions tunes the strictness of Verify.
 type VerifyOptions struct {
 	// MaxClockSkew is the symmetric tolerance allowed on the Date header.
 	// Defaults to 12 hours (matches Mastodon).
 	MaxClockSkew time.Duration
 
-	// RequireDigest enforces the Digest header for requests with a body.
+	// RequireDigest demands a signed, matching Digest header even when the
+	// body is empty. A non-empty body always needs one.
 	RequireDigest bool
+
+	// Now is the clock the Date header is checked against. Defaults to
+	// time.Now.
+	Now func() time.Time
+
+	// Hosts, when not empty, are the names this server is addressed by: the
+	// request's Host must be one of them (compared without regard to case).
+	// The signature covers the Host header, but a signature made for
+	// another server's inbox is a perfectly valid signature; only this
+	// check stops it from being replayed here.
+	Hosts []string
 }
 
-// Verify returns nil if the request's HTTP Signature is valid. It consumes
-// req.Body when bodyBytes is nil; if you've already read the body, pass it
-// in via bodyBytes to avoid double-reads.
-func Verify(req *http.Request, bodyBytes []byte, resolve func(keyID string) (string, error), opts VerifyOptions) error {
+// Verify returns nil if the request carries a valid HTTP Signature that
+// covers the request itself. body is the request body as the caller read it
+// (nil or empty for none); Verify never reads req.Body.
+//
+// A signature only protects the headers it lists, so Verify insists on the
+// set that pins down what was sent, to whom and when:
+//
+//   - (request-target) and host: otherwise the signature could be replayed
+//     against another path. Signing host ties the request to a server only
+//     if that server checks the Host is its own: set VerifyOptions.Hosts;
+//   - date, present and within MaxClockSkew: otherwise a captured request
+//     could be replayed forever;
+//   - digest, present and matching body, whenever there is a body or
+//     RequireDigest is set: otherwise the body could be swapped.
+//
+// resolve returns the PEM public key for the signature's keyId. It is called
+// at most once, and only after every check that does not need the key. The
+// key must be an RSA key of MinKeyBits to MaxKeyBits.
+func Verify(req *http.Request, body []byte, resolve func(keyID string) (string, error), opts VerifyOptions) error {
 	if opts.MaxClockSkew == 0 {
 		opts.MaxClockSkew = 12 * time.Hour
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
 	}
 
 	sigHeader := req.Header.Get("Signature")
@@ -100,7 +138,7 @@ func Verify(req *http.Request, bodyBytes []byte, resolve func(keyID string) (str
 	}
 	keyID := params["keyId"]
 	alg := params["algorithm"]
-	headers := strings.Fields(params["headers"])
+	headers := strings.Fields(strings.ToLower(params["headers"]))
 	sigB64 := params["signature"]
 	if keyID == "" || alg == "" || len(headers) == 0 || sigB64 == "" {
 		return errors.New("Signature header missing fields")
@@ -109,52 +147,66 @@ func Verify(req *http.Request, bodyBytes []byte, resolve func(keyID string) (str
 		return fmt.Errorf("unsupported algorithm %q", alg)
 	}
 
-	// Date sanity.
-	if d := req.Header.Get("Date"); d != "" {
-		t, err := http.ParseTime(d)
-		if err != nil {
-			return fmt.Errorf("parse Date: %w", err)
-		}
-		if delta := time.Since(t); delta > opts.MaxClockSkew || delta < -opts.MaxClockSkew {
-			return fmt.Errorf("Date out of window: %v", delta)
+	if len(opts.Hosts) > 0 && !slices.ContainsFunc(opts.Hosts, func(h string) bool {
+		return strings.EqualFold(h, requestHost(req))
+	}) {
+		return fmt.Errorf("request is addressed to host %q, not to this server", requestHost(req))
+	}
+
+	required := []string{"(request-target)", "host", "date"}
+	needDigest := opts.RequireDigest || len(body) > 0
+	if needDigest {
+		required = append(required, "digest")
+	}
+	for _, h := range required {
+		if !slices.Contains(headers, h) {
+			return fmt.Errorf("signature does not cover %q", h)
 		}
 	}
 
-	// Digest verification (when body is non-empty).
-	if bodyBytes != nil && len(bodyBytes) > 0 {
-		if err := verifyDigest(req.Header.Get("Digest"), bodyBytes); err != nil {
-			if opts.RequireDigest || req.Header.Get("Digest") != "" {
-				return err
-			}
-		}
-	} else if req.Body != nil && opts.RequireDigest {
-		// Read and replace body for downstream handlers.
-		b, err := io.ReadAll(req.Body)
-		if err != nil {
-			return fmt.Errorf("read body: %w", err)
-		}
-		req.Body = io.NopCloser(bytes.NewReader(b))
-		if err := verifyDigest(req.Header.Get("Digest"), b); err != nil {
+	d := req.Header.Get("Date")
+	if d == "" {
+		return errors.New("missing Date header")
+	}
+	t, err := http.ParseTime(d)
+	if err != nil {
+		return fmt.Errorf("parse Date: %w", err)
+	}
+	if delta := opts.Now().Sub(t); delta > opts.MaxClockSkew || delta < -opts.MaxClockSkew {
+		return fmt.Errorf("Date out of window: %v", delta)
+	}
+
+	if needDigest {
+		if err := verifyDigest(req.Header.Get("Digest"), body); err != nil {
 			return err
 		}
-	}
-
-	pubPEM, err := resolve(keyID)
-	if err != nil {
-		return fmt.Errorf("resolve key: %w", err)
-	}
-	pub, err := parsePublicKey(pubPEM)
-	if err != nil {
-		return fmt.Errorf("parse pub key: %w", err)
 	}
 
 	signingStr, err := buildSigningString(req, headers)
 	if err != nil {
 		return err
 	}
+	// A signature is as long as its key's modulus, so one longer than the
+	// largest key we accept cannot verify. Checked on the encoded form:
+	// nothing that large is even decoded, let alone has a key fetched for it.
+	if base64.StdEncoding.DecodedLen(len(sigB64)) > MaxKeyBits/8+2 {
+		return errors.New("signature longer than any accepted key")
+	}
 	sig, err := base64.StdEncoding.DecodeString(sigB64)
 	if err != nil {
 		return fmt.Errorf("decode signature: %w", err)
+	}
+
+	pubPEM, err := resolve(keyID)
+	if err != nil {
+		return fmt.Errorf("resolve key: %w", err)
+	}
+	pub, err := ParsePublicKey(pubPEM)
+	if err != nil {
+		return fmt.Errorf("parse pub key: %w", err)
+	}
+	if len(sig) != pub.Size() {
+		return fmt.Errorf("signature is %d bytes, key modulus is %d", len(sig), pub.Size())
 	}
 	hashed := sha256.Sum256([]byte(signingStr))
 	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hashed[:], sig); err != nil {
@@ -182,22 +234,31 @@ func ParsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
 	return nil, errors.New("unknown private key format")
 }
 
-func parsePublicKey(pemStr string) (*rsa.PublicKey, error) {
+// ParsePublicKey reads a PEM-encoded RSA public key (PKIX or PKCS#1) and
+// refuses one whose modulus is outside MinKeyBits..MaxKeyBits. Use it to
+// vet a key before storing it, so that a key Verify would refuse is never
+// cached.
+func ParsePublicKey(pemStr string) (*rsa.PublicKey, error) {
 	block, _ := pem.Decode([]byte(pemStr))
 	if block == nil {
 		return nil, errors.New("invalid PEM")
 	}
+	var key *rsa.PublicKey
 	if k, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
 		rk, ok := k.(*rsa.PublicKey)
 		if !ok {
 			return nil, errors.New("not RSA")
 		}
-		return rk, nil
+		key = rk
+	} else if k, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+		key = k
+	} else {
+		return nil, errors.New("unknown public key format")
 	}
-	if k, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
-		return k, nil
+	if bits := key.N.BitLen(); bits < MinKeyBits || bits > MaxKeyBits {
+		return nil, fmt.Errorf("RSA key of %d bits; accepted are %d to %d", bits, MinKeyBits, MaxKeyBits)
 	}
-	return nil, errors.New("unknown public key format")
+	return key, nil
 }
 
 func buildSigningString(req *http.Request, headers []string) (string, error) {
@@ -208,11 +269,7 @@ func buildSigningString(req *http.Request, headers []string) (string, error) {
 			lines = append(lines, fmt.Sprintf("(request-target): %s %s",
 				strings.ToLower(req.Method), req.URL.RequestURI()))
 		case "host":
-			host := req.Host
-			if host == "" {
-				host = req.URL.Host
-			}
-			lines = append(lines, "host: "+host)
+			lines = append(lines, "host: "+requestHost(req))
 		default:
 			v := req.Header.Get(http.CanonicalHeaderKey(h))
 			if v == "" {
@@ -222,6 +279,15 @@ func buildSigningString(req *http.Request, headers []string) (string, error) {
 		}
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// requestHost is the Host the request was sent to: req.Host on a server,
+// the URL's host on a client request that does not override it.
+func requestHost(req *http.Request) string {
+	if req.Host != "" {
+		return req.Host
+	}
+	return req.URL.Host
 }
 
 func verifyDigest(digestHeader string, body []byte) error {
@@ -284,6 +350,5 @@ func parseSignatureHeader(s string) (map[string]string, error) {
 	if _, ok := out["keyId"]; !ok {
 		return nil, errors.New("keyId required")
 	}
-	_ = strconv.Itoa
 	return out, nil
 }

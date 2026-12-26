@@ -6,6 +6,10 @@
 // (accounts) and append-only event tables (posts). Writes outside this svc's
 // own tables are not allowed (see ADR-007). Inserts to posts/follows for
 // remote activities go through post-svc/social-svc gRPC.
+//
+// The package holds two adapters with the same methods: Repo (Postgres) and
+// Memory (in-memory, for tests). The modules that use them (delivery,
+// inbound, handler) each declare the narrow store interface they need.
 package repo
 
 import (
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -38,6 +43,16 @@ type LocalActor struct {
 
 var ErrNotFound = errors.New("not found")
 
+// ErrRemoteActorConflict is returned by UpsertRemoteActor when another
+// remote actor (a different actor URI) already holds the same
+// username@domain. That happens when a remote account is deleted and
+// re-created under a new URI. The existing row is left untouched: nothing
+// here can tell which of the two the name now belongs to.
+var ErrRemoteActorConflict = errors.New("another remote actor holds this username@domain")
+
+// uniqueViolation is the SQLSTATE for a violated unique constraint.
+const uniqueViolation = "23505"
+
 func (r *Repo) FindLocalActorByUsername(ctx context.Context, username string) (LocalActor, error) {
 	var a LocalActor
 	err := r.pool.QueryRow(ctx, `
@@ -53,18 +68,26 @@ func (r *Repo) FindLocalActorByUsername(ctx context.Context, username string) (L
 }
 
 type RemoteActor struct {
-	ID            int64
-	ActorURI      string
-	Username      string
-	Domain        string
-	InboxURL      string
-	SharedInbox   string
-	PublicKeyPEM  string
-	PublicKeyID   string
-	DisplayName   string
-	AvatarURL     string
+	ID           int64
+	ActorURI     string
+	Username     string
+	Domain       string
+	InboxURL     string
+	SharedInbox  string
+	PublicKeyPEM string
+	PublicKeyID  string
+	DisplayName  string
+	AvatarURL    string
+	// FetchedAt is when the actor document was last fetched from its
+	// server. Set by the store on upsert; callers use it to age the cache.
+	FetchedAt time.Time
 }
 
+// UpsertRemoteActor caches a fetched remote actor, keyed by actor URI. For a
+// URI already cached it refreshes the inboxes, the key, the display name and
+// avatar, and fetched_at; username and domain are those of the first fetch.
+// It returns ErrRemoteActorConflict when username@domain belongs to another
+// actor URI.
 func (r *Repo) UpsertRemoteActor(ctx context.Context, a RemoteActor) (RemoteActor, error) {
 	err := r.pool.QueryRow(ctx, `
 		INSERT INTO remote_actors (actor_uri, username, domain, inbox_url, shared_inbox,
@@ -78,10 +101,16 @@ func (r *Repo) UpsertRemoteActor(ctx context.Context, a RemoteActor) (RemoteActo
 		        display_name = EXCLUDED.display_name,
 		        avatar_url = EXCLUDED.avatar_url,
 		        fetched_at = now()
-		RETURNING id`,
+		RETURNING id, fetched_at`,
 		a.ActorURI, a.Username, a.Domain, a.InboxURL, a.SharedInbox,
 		a.PublicKeyPEM, a.PublicKeyID, a.DisplayName, a.AvatarURL,
-	).Scan(&a.ID)
+	).Scan(&a.ID, &a.FetchedAt)
+	// ON CONFLICT covers actor_uri, so the only unique constraint left to
+	// violate is UNIQUE (username, domain).
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+		return RemoteActor{}, fmt.Errorf("%w: %s@%s", ErrRemoteActorConflict, a.Username, a.Domain)
+	}
 	return a, err
 }
 
@@ -90,11 +119,11 @@ func (r *Repo) FindRemoteActorByURI(ctx context.Context, uri string) (RemoteActo
 	var shared, displayName, avatar *string
 	err := r.pool.QueryRow(ctx, `
 		SELECT id, actor_uri, username, domain, inbox_url, shared_inbox,
-		       public_key_pem, public_key_id, display_name, avatar_url
+		       public_key_pem, public_key_id, display_name, avatar_url, fetched_at
 		  FROM remote_actors
 		 WHERE actor_uri = $1`, uri,
 	).Scan(&a.ID, &a.ActorURI, &a.Username, &a.Domain, &a.InboxURL, &shared,
-		&a.PublicKeyPEM, &a.PublicKeyID, &displayName, &avatar)
+		&a.PublicKeyPEM, &a.PublicKeyID, &displayName, &avatar, &a.FetchedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RemoteActor{}, ErrNotFound
 	}
@@ -110,21 +139,18 @@ func (r *Repo) FindRemoteActorByURI(ctx context.Context, uri string) (RemoteActo
 	return a, err
 }
 
-// FindPublicKey is the resolver used by httpsig.Verify. It looks up the
-// remote actor's stored public key by keyId (which is the actor URI plus
-// fragment, e.g. https://mastodon.social/users/foo#main-key).
-func (r *Repo) FindPublicKey(ctx context.Context, keyID string) (string, error) {
-	var pem string
+// InboxProcessed reports whether the inbound activity was already recorded
+// by MarkInboxProcessed.
+func (r *Repo) InboxProcessed(ctx context.Context, activityID string) (bool, error) {
+	var seen bool
 	err := r.pool.QueryRow(ctx, `
-		SELECT public_key_pem FROM remote_actors WHERE public_key_id = $1`, keyID,
-	).Scan(&pem)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
-	}
-	return pem, err
+		SELECT EXISTS (SELECT 1 FROM inbox_processed WHERE activity_id = $1)`, activityID,
+	).Scan(&seen)
+	return seen, err
 }
 
-// Idempotency check + insert. Returns true if the activity was already seen.
+// MarkInboxProcessed records an inbound activity as processed. Returns true
+// if it was already recorded.
 func (r *Repo) MarkInboxProcessed(ctx context.Context, activityID, activityType string) (already bool, err error) {
 	tag, err := r.pool.Exec(ctx, `
 		INSERT INTO inbox_processed (activity_id, activity_type)
@@ -137,6 +163,22 @@ func (r *Repo) MarkInboxProcessed(ctx context.Context, activityID, activityType 
 	return tag.RowsAffected() == 0, nil
 }
 
+// DeliveryStatus is federation_deliveries.status.
+type DeliveryStatus string
+
+const (
+	// DeliveryPending: waiting for its first attempt, leased to an attempt
+	// in flight, or waiting for a retry. Claimable once next_retry_at passes.
+	DeliveryPending DeliveryStatus = "pending"
+	// DeliverySuccess: the target inbox answered 2xx.
+	DeliverySuccess DeliveryStatus = "success"
+	// DeliveryFailed: every retry was used up.
+	DeliveryFailed DeliveryStatus = "failed"
+	// DeliveryDropped: gave up at once on an error retrying cannot fix.
+	DeliveryDropped DeliveryStatus = "dropped"
+)
+
+// Delivery is one queued POST of an activity to one remote inbox.
 type Delivery struct {
 	ID           int64
 	ActivityID   string
@@ -144,24 +186,45 @@ type Delivery struct {
 	ActorURI     string
 	TargetInbox  string
 	Body         []byte
-	Attempts     int32
+	// Attempts counts claims, including the one that returned this value:
+	// it is 1 during the first attempt.
+	Attempts int32
 }
 
+// Settlement is the result of one delivery attempt, as written back to the
+// queue. Status DeliveryPending means "retry once RetryAfter has passed";
+// RetryAfter is ignored for the other statuses.
+type Settlement struct {
+	Status     DeliveryStatus
+	HTTPStatus int    // 0 when no response was received
+	Error      string // empty on success
+	RetryAfter time.Duration
+}
+
+// EnqueueDelivery queues d. Queuing the same activity for the same inbox
+// again is a no-op, so the caller can safely re-run after a partial failure.
 func (r *Repo) EnqueueDelivery(ctx context.Context, d Delivery) error {
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO federation_deliveries
 		    (activity_id, activity_type, actor_uri, target_inbox, body)
-		VALUES ($1, $2, $3, $4, $5)`,
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (activity_id, target_inbox) DO NOTHING`,
 		d.ActivityID, d.ActivityType, d.ActorURI, d.TargetInbox, d.Body,
 	)
 	return err
 }
 
-func (r *Repo) ClaimNextDeliveries(ctx context.Context, limit int) ([]Delivery, error) {
+// ClaimDeliveries hands out up to limit due deliveries and leases each one:
+// a claimed delivery is invisible to every other claim until it is settled
+// or the lease runs out. The lease is what lets several workers (and several
+// replicas) poll the same queue without delivering the same row twice, and
+// what returns a delivery to the queue if its worker dies mid-attempt.
+func (r *Repo) ClaimDeliveries(ctx context.Context, limit int, lease time.Duration) ([]Delivery, error) {
 	rows, err := r.pool.Query(ctx, `
 		UPDATE federation_deliveries
 		   SET attempts = attempts + 1,
-		       last_attempt_at = now()
+		       last_attempt_at = now(),
+		       next_retry_at = now() + make_interval(secs => $2::double precision)
 		 WHERE id IN (
 		     SELECT id FROM federation_deliveries
 		      WHERE status='pending' AND next_retry_at <= now()
@@ -170,7 +233,7 @@ func (r *Repo) ClaimNextDeliveries(ctx context.Context, limit int) ([]Delivery, 
 		      FOR UPDATE SKIP LOCKED
 		 )
 		RETURNING id, activity_id, activity_type, actor_uri, target_inbox, body, attempts`,
-		limit,
+		limit, lease.Seconds(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("claim: %w", err)
@@ -188,29 +251,24 @@ func (r *Repo) ClaimNextDeliveries(ctx context.Context, limit int) ([]Delivery, 
 	return out, rows.Err()
 }
 
-func (r *Repo) MarkDelivered(ctx context.Context, id int64, httpStatus int) error {
+// SettleDelivery writes the result of an attempt. Only a pending delivery
+// can be settled: a terminal status is never overwritten, so a late result
+// from an attempt that outlived its lease cannot reopen a finished delivery.
+func (r *Repo) SettleDelivery(ctx context.Context, id int64, s Settlement) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE federation_deliveries
-		   SET status='success', http_status=$2
-		 WHERE id=$1`, id, httpStatus)
-	return err
-}
-
-func (r *Repo) MarkFailed(ctx context.Context, id int64, httpStatus int, errMsg string, maxAttempts int32, nextDelay time.Duration) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE federation_deliveries
-		   SET status = CASE WHEN attempts >= $4 THEN 'failed' ELSE 'pending' END,
-		       http_status = $2,
-		       error = $3,
-		       next_retry_at = now() + ($5 || ' seconds')::interval
-		 WHERE id = $1`,
-		id, httpStatus, errMsg, maxAttempts, fmt.Sprintf("%d", int(nextDelay.Seconds())),
+		   SET status = $2,
+		       http_status = $3,
+		       error = NULLIF($4, ''),
+		       next_retry_at = now() + make_interval(secs => $5::double precision)
+		 WHERE id = $1 AND status = 'pending'`,
+		id, string(s.Status), s.HTTPStatus, s.Error, s.RetryAfter.Seconds(),
 	)
 	return err
 }
 
-// LocalActorPosts returns last N local-public posts as a simple slice for
-// outbox responses. Joins to derive actor_username.
+// LocalPost is a local post joined to its author's username, as needed to
+// build the outbound Create activity.
 type LocalPost struct {
 	ID         int64
 	ActivityID string
@@ -235,8 +293,8 @@ func (r *Repo) FindLocalPostByID(ctx context.Context, id int64) (LocalPost, erro
 	return p, err
 }
 
-// Followees of a remote actor → returns the inbox URLs we need to deliver to
-// when the local actor produces an outbound activity.
+// DeliveryTarget is a remote follower's inboxes: where an outbound activity
+// of the followed local actor has to be delivered.
 type DeliveryTarget struct {
 	ActorURI    string
 	Inbox       string
@@ -245,6 +303,10 @@ type DeliveryTarget struct {
 
 // RemoteFollowersOf returns the remote_actors who follow the given local
 // account. Used to build the recipient list for outbound Create activities.
+//
+// NOTE: this reads the follows table, which belongs to social-svc and is not
+// among the shared reads ADR-007 lists (accounts, posts). Left as is; it
+// needs either an ADR amendment or a social-svc query.
 func (r *Repo) RemoteFollowersOf(ctx context.Context, localActorID int64) ([]DeliveryTarget, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT ra.actor_uri, ra.inbox_url, COALESCE(ra.shared_inbox,'')

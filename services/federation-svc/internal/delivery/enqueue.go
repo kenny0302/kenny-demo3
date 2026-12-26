@@ -2,167 +2,122 @@ package delivery
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
 	"go.uber.org/zap"
 
+	"github.com/kenny0302/plaza/pkg/events"
+	"github.com/kenny0302/plaza/services/federation-svc/internal/egress"
+	"github.com/kenny0302/plaza/services/federation-svc/internal/identity"
 	"github.com/kenny0302/plaza/services/federation-svc/internal/repo"
 )
 
-// Enqueuer consumes domain events from NATS and turns them into
-// federation_deliveries rows (one per recipient inbox).
+// Subscription is federation-svc's durable consumer for outbound federation.
+var Subscription = events.Subscription{
+	Durable:     "federation-svc-outbound",
+	Description: "Builds outbound Activities for federation",
+}
+
+// Enqueuer turns domain events into queued deliveries, one per recipient
+// inbox.
 type Enqueuer struct {
-	js   jetstream.JetStream
-	repo *repo.Repo
-	log  *zap.Logger
+	store  Store
+	ids    identity.Local
+	egress egress.Policy
+	log    *zap.Logger
 }
 
-func NewEnqueuer(js jetstream.JetStream, r *repo.Repo, log *zap.Logger) *Enqueuer {
-	return &Enqueuer{js: js, repo: r, log: log}
+// NewEnqueuer returns an Enqueuer that queues deliveries only to inboxes
+// policy allows connecting to.
+func NewEnqueuer(store Store, ids identity.Local, policy egress.Policy, log *zap.Logger) *Enqueuer {
+	return &Enqueuer{store: store, ids: ids, egress: policy, log: log}
 }
 
-type postCreatedEvt struct {
-	Post struct {
-		ID         int64     `json:"id"`
-		ActivityID string    `json:"activity_id"`
-		ActorKind  string    `json:"actor_kind"`
-		ActorID    int64     `json:"actor_id"`
-		Content    string    `json:"content"`
-		Visibility string    `json:"visibility"`
-		ReplyToID  *int64    `json:"reply_to_id,omitempty"`
-		CreatedAt  time.Time `json:"created_at"`
-	} `json:"post"`
+// Register adds the outbound federation handlers to r.
+func (e *Enqueuer) Register(r *events.Router) {
+	events.Handle(r, e.OnPostCreated)
 }
 
-func (e *Enqueuer) Run(ctx context.Context) error {
-	stream, err := e.js.Stream(ctx, "PLAZA_EVENTS")
+// OnPostCreated queues a Create{Note} delivery for every remote inbox that
+// follows the author.
+//
+// A returned error asks for the event to be redelivered, and every failure
+// to read or to queue returns one: acking after a failed enqueue would lose
+// that delivery for good. Redelivery runs the whole handler again, which is
+// safe because the activity is rebuilt identically and enqueuing is
+// idempotent per (activity, inbox).
+//
+// One inbox that cannot be queued does not hold back the others: every
+// target is tried, and the error returned afterwards names the ones that
+// failed, so the redelivery only has those left to do. An inbox URL that the
+// egress policy refuses is skipped for good, since no retry can make it
+// acceptable.
+func (e *Enqueuer) OnPostCreated(ctx context.Context, evt events.PostCreated) error {
+	if evt.Post.ActorKind != "local" {
+		// Only posts this instance originates are announced to other servers.
+		return nil
+	}
+	post, err := e.store.FindLocalPostByID(ctx, evt.Post.ID)
+	if errors.Is(err, repo.ErrNotFound) {
+		// Deleted before we got here. Redelivery cannot bring it back.
+		e.log.Info("post gone before federation", zap.Int64("post", evt.Post.ID))
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("get stream: %w", err)
+		return fmt.Errorf("find local post %d: %w", evt.Post.ID, err)
 	}
-	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable:        "federation-svc-outbound",
-		Description:    "Builds outbound Activities for federation",
-		AckPolicy:      jetstream.AckExplicitPolicy,
-		AckWait:        30 * time.Second,
-		MaxDeliver:     5,
-		FilterSubjects: []string{"post.created.v1"},
-	})
+	to, cc, ok := audience(evt.Post.Visibility, e.ids.Followers(post.Username))
+	if !ok {
+		return nil
+	}
+	activityID, body, err := createNote(e.ids, post, to, cc)
 	if err != nil {
-		return fmt.Errorf("create consumer: %w", err)
-	}
-	iter, err := cons.Messages(jetstream.PullMaxMessages(32))
-	if err != nil {
-		return fmt.Errorf("pull: %w", err)
-	}
-	defer iter.Stop()
-	e.log.Info("federation outbound enqueuer started")
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		msg, err := iter.Next()
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrMsgIteratorClosed) {
-				return nil
-			}
-			e.log.Error("next msg", zap.Error(err))
-			continue
-		}
-		e.handle(ctx, msg)
-	}
-}
-
-func (e *Enqueuer) handle(ctx context.Context, msg jetstream.Msg) {
-	var evt postCreatedEvt
-	if err := json.Unmarshal(msg.Data(), &evt); err != nil {
-		e.log.Error("decode post.created", zap.Error(err))
-		_ = msg.Term()
-		return
-	}
-	if evt.Post.ActorKind != "local" || evt.Post.Visibility == "followers" {
-		// Remote-origin posts are not federated out; followers-only handling deferred.
-		_ = msg.Ack()
-		return
-	}
-	post, err := e.repo.FindLocalPostByID(ctx, evt.Post.ID)
-	if err != nil {
-		e.log.Error("find local post", zap.Error(err))
-		_ = msg.Nak()
-		return
+		return fmt.Errorf("build create: %w", err)
 	}
 
-	actorURI := actorURIFromActivityID(post.ActivityID)
-	if actorURI == "" {
-		// Fallback: derive from BASE_URL + username. The activity_id format
-		// is `<base>/posts/<ulid>` so we need to use the actor's username
-		// instead. Look it up directly.
-		la, err := e.repo.FindLocalActorByUsername(ctx, post.Username)
-		if err == nil {
-			actorURI = baseFromActivityID(post.ActivityID) + "/users/" + la.Username
-		}
-	}
-
-	body, err := BuildCreateNote(actorURI, post.ActivityID, post.Content, post.CreatedAt, "")
+	targets, err := e.store.RemoteFollowersOf(ctx, post.ActorID)
 	if err != nil {
-		e.log.Error("build create", zap.Error(err))
-		_ = msg.Nak()
-		return
+		return fmt.Errorf("remote followers: %w", err)
 	}
-
-	targets, err := e.repo.RemoteFollowersOf(ctx, post.ActorID)
-	if err != nil {
-		e.log.Error("remote followers", zap.Error(err))
-		_ = msg.Nak()
-		return
-	}
-	// Dedupe by sharedInbox / inbox.
+	// One POST per server, not per follower: followers behind the same
+	// shared inbox are reached by a single delivery.
 	seen := make(map[string]struct{}, len(targets))
+	var queued int
+	var failed []error
 	for _, t := range targets {
 		inbox := t.Inbox
 		if t.SharedInbox != "" {
 			inbox = t.SharedInbox
 		}
-		if _, ok := seen[inbox]; ok {
+		if _, dup := seen[inbox]; dup {
 			continue
 		}
 		seen[inbox] = struct{}{}
-		err := e.repo.EnqueueDelivery(ctx, repo.Delivery{
-			ActivityID:   post.ActivityID + "/activity",
+		// Actors cached before inbox URLs were vetted on fetch may carry
+		// anything here.
+		if err := e.egress.CheckURL(inbox); err != nil {
+			e.log.Warn("skipping follower with an unusable inbox",
+				zap.String("follower", t.ActorURI), zap.Error(err))
+			continue
+		}
+		err := e.store.EnqueueDelivery(ctx, repo.Delivery{
+			ActivityID:   activityID,
 			ActivityType: "Create",
-			ActorURI:     actorURI,
+			ActorURI:     e.ids.ActorURI(post.Username),
 			TargetInbox:  inbox,
 			Body:         body,
 		})
 		if err != nil {
-			e.log.Error("enqueue delivery", zap.Error(err))
+			failed = append(failed, fmt.Errorf("enqueue delivery to %s: %w", inbox, err))
+			continue
 		}
+		queued++
 	}
 	e.log.Info("queued federation delivery",
 		zap.Int64("post", post.ID),
-		zap.Int("targets", len(seen)),
+		zap.Int("targets", queued),
+		zap.Int("failed", len(failed)),
 	)
-	_ = msg.Ack()
-}
-
-// activity_id is "<base>/posts/<ulid>" — derive the actor URI by replacing
-// "posts" with "users" and the ulid with the username. Since we can't get
-// the username from the activity_id alone, this is best-effort; callers must
-// fall back to a direct lookup.
-func actorURIFromActivityID(_ string) string { return "" }
-
-func baseFromActivityID(actID string) string {
-	const seg = "/posts/"
-	for i := 0; i+len(seg) <= len(actID); i++ {
-		if actID[i:i+len(seg)] == seg {
-			return actID[:i]
-		}
-	}
-	return ""
+	return errors.Join(failed...)
 }

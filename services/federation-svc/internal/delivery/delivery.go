@@ -1,189 +1,246 @@
-// Package delivery is the outbound side of federation. Two pieces:
+// Package delivery is the outbound side of federation: a queue of activities
+// to POST to remote inboxes.
 //
-//   - Enqueuer: triggered by NATS post.created.v1 / social.followed.v1 etc.
-//     Builds the AS2 Activity, signs it (per-actor RSA key), and inserts one
-//     federation_deliveries row per target inbox (de-duplicating on sharedInbox).
+//   - Enqueuer puts deliveries on the queue. It is driven by domain events
+//     (post.created.v1), builds the Activity and queues one delivery per
+//     target inbox.
+//   - Worker takes deliveries off the queue, signs and POSTs them, and
+//     settles each attempt.
+//   - Policy decides what an attempt's result means: delivered, retry after
+//     a backoff, or give up.
 //
-//   - Worker: a fleet of N goroutines that claim pending rows via
-//     SKIP LOCKED, POST them, and update status with exponential backoff.
+// The queue's rules live here, not in SQL: the store claims, leases and
+// writes back what Policy decided.
 package delivery
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/kenny0302/plaza/pkg/apub"
 	"github.com/kenny0302/plaza/pkg/httpsig"
+	"github.com/kenny0302/plaza/services/federation-svc/internal/identity"
 	"github.com/kenny0302/plaza/services/federation-svc/internal/repo"
 )
 
-type Worker struct {
-	repo        *repo.Repo
-	client      *http.Client
-	userAgent   string
-	maxAttempts int32
-	pollEvery   time.Duration
-	timeout     time.Duration
-	log         *zap.Logger
+// Store is the persistence seam of the delivery queue. Adapters: repo.Repo
+// (Postgres) and repo.Memory.
+type Store interface {
+	// FindLocalPostByID returns repo.ErrNotFound when the post does not
+	// exist, is not local, or was deleted.
+	FindLocalPostByID(ctx context.Context, id int64) (repo.LocalPost, error)
+	// FindLocalActorByUsername returns repo.ErrNotFound for an unknown username.
+	FindLocalActorByUsername(ctx context.Context, username string) (repo.LocalActor, error)
+	RemoteFollowersOf(ctx context.Context, localActorID int64) ([]repo.DeliveryTarget, error)
+
+	// EnqueueDelivery is idempotent per (ActivityID, TargetInbox).
+	EnqueueDelivery(ctx context.Context, d repo.Delivery) error
+	// ClaimDeliveries returns up to limit due deliveries. Each one is leased:
+	// no other claim returns it until it is settled or lease has passed.
+	ClaimDeliveries(ctx context.Context, limit int, lease time.Duration) ([]repo.Delivery, error)
+	// SettleDelivery writes an attempt's result. It has no effect on a
+	// delivery that already reached a terminal status.
+	SettleDelivery(ctx context.Context, id int64, s repo.Settlement) error
 }
 
-func NewWorker(r *repo.Repo, userAgent string, maxAttempts int32, pollEvery, timeout time.Duration, log *zap.Logger) *Worker {
+var (
+	_ Store = (*repo.Repo)(nil)
+	_ Store = (*repo.Memory)(nil)
+)
+
+const (
+	settleTimeout = 5 * time.Second
+	// leaseMargin is slack on top of the longest an attempt can take, so a
+	// slow attempt is never reclaimed while it is still running.
+	leaseMargin = 30 * time.Second
+	// A remote inbox's response body is of no use to us; read a little so
+	// the connection can be reused, and no more.
+	maxResponseDrain = 64 << 10
+)
+
+// WorkerConfig tunes a Worker.
+type WorkerConfig struct {
+	UserAgent string
+	// MaxAttempts is how many attempts a delivery gets before it is failed.
+	MaxAttempts int
+	// PollEvery is how often the queue is asked for due deliveries.
+	PollEvery time.Duration
+	// Timeout bounds one whole attempt: key lookup, request and response.
+	Timeout time.Duration
+}
+
+// Worker delivers queued activities.
+type Worker struct {
+	store  Store
+	ids    identity.Local
+	client *http.Client
+	policy Policy
+	cfg    WorkerConfig
+	log    *zap.Logger
+}
+
+// NewWorker returns a Worker that POSTs through transport, the seam to the
+// remote servers. In production that is egress.Policy.Transport(): the
+// targets are URLs remote servers chose, and the transport is what refuses
+// to connect to an address inside our own network. The timeout and the
+// redirect policy are the Worker's own.
+func NewWorker(store Store, ids identity.Local, transport http.RoundTripper, cfg WorkerConfig, log *zap.Logger) *Worker {
 	return &Worker{
-		repo:        r,
-		client:      &http.Client{Timeout: timeout},
-		userAgent:   userAgent,
-		maxAttempts: maxAttempts,
-		pollEvery:   pollEvery,
-		timeout:     timeout,
-		log:         log,
+		store: store,
+		ids:   ids,
+		client: &http.Client{
+			Transport: transport,
+			// Never follow a redirect. net/http would replay a redirected
+			// POST as a bodiless GET and a 200 to that would count as
+			// delivered; and the signature covers the original host and
+			// path only. The 3xx goes to the policy as a retryable result.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		policy: Policy{MaxAttempts: int32(cfg.MaxAttempts)},
+		cfg:    cfg,
+		log:    log,
 	}
 }
 
+// lease is how long a claimed delivery stays invisible to other claims: the
+// longest an attempt and its settlement can take, plus a margin. It must
+// outlast the attempt, or a slow delivery would be claimed and POSTed again
+// while still in flight.
+func (w *Worker) lease() time.Duration { return w.cfg.Timeout + settleTimeout + leaseMargin }
+
+// Run delivers up to parallel deliveries at a time until ctx is cancelled. It
+// then stops claiming, waits for the attempts already in flight (each
+// bounded by WorkerConfig.Timeout) and returns ctx.Err().
+//
+// The queue is asked for work at once, then every PollEvery while it is
+// idle. While it is not idle (the last claim filled every free slot, so
+// there may be more) the next claim follows as soon as a slot frees:
+// throughput is set by parallel and by how fast the remotes answer, not by
+// the poll interval.
 func (w *Worker) Run(ctx context.Context, parallel int) error {
-	t := time.NewTicker(w.pollEvery)
+	t := time.NewTicker(w.cfg.PollEvery)
 	defer t.Stop()
-	sem := make(chan struct{}, parallel)
+	slots := make(chan struct{}, parallel)
+	freed := make(chan struct{}, 1) // a slot was released since the last claim
+	var inFlight sync.WaitGroup
+	defer inFlight.Wait()
+
 	w.log.Info("delivery worker started",
 		zap.Int("parallel", parallel),
-		zap.Int32("max_attempts", w.maxAttempts),
+		zap.Int("max_attempts", w.cfg.MaxAttempts),
 	)
+	backlog := false // the last claim filled every free slot: there may be more
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
+		// Claim only what can start right away: a claimed delivery's lease
+		// is already running, so it must not sit waiting for a free slot.
+		if free := parallel - len(slots); free > 0 && ctx.Err() == nil {
+			batch, err := w.store.ClaimDeliveries(ctx, free, w.lease())
+			if err != nil && ctx.Err() == nil {
+				w.log.Error("claim", zap.Error(err))
+			}
+			// A failed claim counts as idle, so a broken store is retried
+			// at the poll interval and not in a tight loop.
+			backlog = err == nil && len(batch) == free
+			for _, d := range batch {
+				slots <- struct{}{}
+				inFlight.Add(1)
+				go func() {
+					defer inFlight.Done()
+					w.deliver(ctx, d)
+					<-slots
+					select {
+					case freed <- struct{}{}:
+					default: // a wake-up is already pending
+					}
+				}()
+			}
 		}
-		batch, err := w.repo.ClaimNextDeliveries(ctx, 50)
-		if err != nil {
-			w.log.Error("claim", zap.Error(err))
-			continue
-		}
-		for _, d := range batch {
-			d := d
-			sem <- struct{}{}
-			go func() {
-				defer func() { <-sem }()
-				w.deliver(ctx, d)
-			}()
+
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+				break wait
+			case <-freed:
+				if backlog {
+					break wait
+				}
+			}
 		}
 	}
 }
 
+// deliver makes one attempt and settles it. It is deliberately not cancelled
+// by ctx: an attempt that has started is cheaper to finish than to abandon,
+// since abandoning it burns the attempt and may leave the remote with a POST
+// we then repeat.
 func (w *Worker) deliver(ctx context.Context, d repo.Delivery) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.TargetInbox, bytes.NewReader(d.Body))
-	if err != nil {
-		_ = w.repo.MarkFailed(ctx, d.ID, 0, err.Error(), w.maxAttempts, backoff(d.Attempts))
+	ctx = context.WithoutCancel(ctx)
+
+	actx, cancel := context.WithTimeout(ctx, w.cfg.Timeout)
+	result := w.attempt(actx, d)
+	cancel()
+
+	s := w.policy.Decide(d.Attempts, result)
+
+	sctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	defer cancel()
+	if err := w.store.SettleDelivery(sctx, d.ID, s); err != nil {
+		// The delivery stays leased and is claimed again when the lease
+		// runs out. If this attempt had succeeded the remote sees the
+		// activity twice, which it deduplicates by activity id.
+		w.log.Error("settle delivery", zap.Int64("id", d.ID), zap.Error(err))
 		return
 	}
-	req.Header.Set("Content-Type", apub.ContentTypeAS)
-	req.Header.Set("User-Agent", w.userAgent)
+	w.log.Info("delivery attempt",
+		zap.String("target", d.TargetInbox),
+		zap.String("type", d.ActivityType),
+		zap.Int32("attempt", d.Attempts),
+		zap.String("status", string(s.Status)),
+		zap.Int("http_status", s.HTTPStatus),
+		zap.String("error", s.Error),
+	)
+}
 
-	// The signing key is the actor's private key. We look it up by actor URI
-	// → local account row → private_key_pem. The keyId is actorURI + "#main-key".
-	actor, err := w.repo.FindLocalActorByUsername(ctx, usernameFromURI(d.ActorURI))
+// attempt signs d as its actor and POSTs it to the target inbox.
+func (w *Worker) attempt(ctx context.Context, d repo.Delivery) Result {
+	username, ok := w.ids.Username(d.ActorURI)
+	if !ok {
+		return SetupFailed(fmt.Errorf("actor %q is not a local actor", d.ActorURI))
+	}
+	actor, err := w.store.FindLocalActorByUsername(ctx, username)
 	if err != nil {
-		_ = w.repo.MarkFailed(ctx, d.ID, 0, fmt.Sprintf("find actor: %v", err), w.maxAttempts, backoff(d.Attempts))
-		return
+		return SetupFailed(fmt.Errorf("find actor %q: %w", username, err))
 	}
 	priv, err := httpsig.ParsePrivateKey(actor.PrivateKeyPEM)
 	if err != nil {
-		_ = w.repo.MarkFailed(ctx, d.ID, 0, fmt.Sprintf("parse priv: %v", err), w.maxAttempts, backoff(d.Attempts))
-		return
+		return SetupFailed(fmt.Errorf("parse private key of %q: %w", username, err))
 	}
-	if err := httpsig.Sign(req, d.ActorURI+"#main-key", priv, d.Body); err != nil {
-		_ = w.repo.MarkFailed(ctx, d.ID, 0, fmt.Sprintf("sign: %v", err), w.maxAttempts, backoff(d.Attempts))
-		return
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.TargetInbox, bytes.NewReader(d.Body))
+	if err != nil {
+		return SetupFailed(fmt.Errorf("build request: %w", err))
+	}
+	req.Header.Set("Content-Type", apub.ContentTypeAS)
+	req.Header.Set("User-Agent", w.cfg.UserAgent)
+	if err := httpsig.Sign(req, w.ids.KeyID(username), priv, d.Body); err != nil {
+		return SetupFailed(fmt.Errorf("sign: %w", err))
 	}
 
 	resp, err := w.client.Do(req)
 	if err != nil {
-		_ = w.repo.MarkFailed(ctx, d.ID, 0, err.Error(), w.maxAttempts, backoff(d.Attempts))
-		return
+		return TransportFailed(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		_ = w.repo.MarkDelivered(ctx, d.ID, resp.StatusCode)
-		w.log.Info("delivered",
-			zap.String("target", d.TargetInbox),
-			zap.String("type", d.ActivityType),
-			zap.Int("status", resp.StatusCode),
-		)
-		return
-	}
-	// Retry on 5xx / 429; give up on 4xx (except 408/429).
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
-		_ = w.repo.MarkFailed(ctx, d.ID, resp.StatusCode, "client error", w.maxAttempts, 0)
-		return
-	}
-	_ = w.repo.MarkFailed(ctx, d.ID, resp.StatusCode, "server error", w.maxAttempts, backoff(d.Attempts))
-}
-
-func backoff(attempts int32) time.Duration {
-	// 30s, 2m, 8m, 32m, 2h ... capped at 12h.
-	exp := math.Min(math.Pow(4, float64(attempts))*30, 12*60*60)
-	return time.Duration(exp) * time.Second
-}
-
-// usernameFromURI extracts "<name>" from "<base>/users/<name>". Works for
-// the URIs Plaza issues; we don't try to be general for arbitrary actor URIs.
-func usernameFromURI(uri string) string {
-	const seg = "/users/"
-	idx := -1
-	for i := 0; i+len(seg) <= len(uri); i++ {
-		if uri[i:i+len(seg)] == seg {
-			idx = i + len(seg)
-			break
-		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	name := uri[idx:]
-	for i, c := range name {
-		if c == '/' || c == '#' || c == '?' {
-			return name[:i]
-		}
-	}
-	return name
-}
-
-// BuildCreateNote turns a local post into a Create{Note} Activity, marshals
-// it, and returns the body to deliver.
-func BuildCreateNote(actorURI, postActivityID, content string, published time.Time, replyTo string) ([]byte, error) {
-	now := time.Now().UTC()
-	noteID := postActivityID
-	activityID := postActivityID + "/activity"
-	to := []string{apub.PublicCollection}
-	cc := []string{actorURI + "/followers"}
-
-	a := apub.Activity{
-		Context:   []any{apub.ContextActivityStreams, apub.ContextSecurity},
-		ID:        activityID,
-		Type:      "Create",
-		Actor:     actorURI,
-		Published: now,
-		To:        to,
-		CC:        cc,
-		Object: apub.Note{
-			Type:         "Note",
-			ID:           noteID,
-			AttributedTo: actorURI,
-			Content:      content,
-			Published:    published,
-			To:           to,
-			CC:           cc,
-			InReplyTo:    replyTo,
-		},
-	}
-	return json.Marshal(a)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrain))
+	return Responded(resp.StatusCode)
 }
