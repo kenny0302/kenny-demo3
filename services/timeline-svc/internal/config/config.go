@@ -1,10 +1,9 @@
 package config
 
+import "github.com/kenny0302/plaza/pkg/lifecycle"
+
 type Config struct {
-	LogLevel     string  `envconfig:"LOG_LEVEL" default:"info"`
-	Environment  string  `envconfig:"ENVIRONMENT" default:"dev"`
-	OTELEndpoint string  `envconfig:"OTEL_EXPORTER_OTLP_ENDPOINT" default:"localhost:4317"`
-	OTELSample   float64 `envconfig:"OTEL_SAMPLE_RATIO" default:"1.0"`
+	lifecycle.Env
 
 	GRPCAddr  string `envconfig:"GRPC_ADDR" default:":9092"`
 	RedisAddr string `envconfig:"REDIS_ADDR" default:"localhost:6379"`
