@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oklog/ulid/v2"
 	"go.uber.org/zap"
 
-	"github.com/kenny0302/plaza/pkg/outbox"
+	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/services/social-svc/internal/adapter/outbound/repo"
 	"github.com/kenny0302/plaza/services/social-svc/internal/domain"
 )
@@ -25,27 +24,6 @@ type Service struct {
 
 func NewService(r *repo.FollowRepo, pool *pgxpool.Pool, baseURL string, log *zap.Logger) *Service {
 	return &Service{repo: r, pool: pool, baseURL: baseURL, log: log}
-}
-
-type FollowedEvent struct {
-	SchemaVersion string    `json:"schema_version"`
-	EventID       string    `json:"event_id"`
-	OccurredAt    time.Time `json:"occurred_at"`
-	FollowerKind  string    `json:"follower_kind"`
-	FollowerID    int64     `json:"follower_id"`
-	FolloweeKind  string    `json:"followee_kind"`
-	FolloweeID    int64     `json:"followee_id"`
-	State         string    `json:"state"`
-	ActivityID    string    `json:"activity_id"`
-}
-
-type UnfollowedEvent struct {
-	SchemaVersion string    `json:"schema_version"`
-	EventID       string    `json:"event_id"`
-	OccurredAt    time.Time `json:"occurred_at"`
-	FollowerID    int64     `json:"follower_id"`
-	FolloweeKind  string    `json:"followee_kind"`
-	FolloweeID    int64     `json:"followee_id"`
 }
 
 type FollowResult struct {
@@ -79,19 +57,15 @@ func (s *Service) Follow(ctx context.Context, followerID int64, followeeKind str
 		return FollowResult{}, err
 	}
 
-	evt := FollowedEvent{
-		SchemaVersion: "1.0",
-		EventID:       ulid.Make().String(),
-		OccurredAt:    time.Now().UTC(),
-		FollowerKind:  domain.KindLocal,
-		FollowerID:    followerID,
-		FolloweeKind:  followeeKind,
-		FolloweeID:    followeeID,
-		State:         saved.State,
-		ActivityID:    saved.ActivityID,
-	}
-	if _, err := outbox.Enqueue(ctx, tx, "social.followed.v1", evt); err != nil {
-		return FollowResult{}, fmt.Errorf("enqueue: %w", err)
+	if err := events.Emit(ctx, tx, &events.Followed{
+		FollowerKind: domain.KindLocal,
+		FollowerID:   followerID,
+		FolloweeKind: followeeKind,
+		FolloweeID:   followeeID,
+		State:        saved.State,
+		ActivityID:   saved.ActivityID,
+	}); err != nil {
+		return FollowResult{}, fmt.Errorf("emit: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return FollowResult{}, fmt.Errorf("commit: %w", err)
@@ -122,16 +96,12 @@ func (s *Service) Unfollow(ctx context.Context, followerID int64, followeeKind s
 		}
 		return err
 	}
-	evt := UnfollowedEvent{
-		SchemaVersion: "1.0",
-		EventID:       ulid.Make().String(),
-		OccurredAt:    time.Now().UTC(),
-		FollowerID:    followerID,
-		FolloweeKind:  followeeKind,
-		FolloweeID:    followeeID,
-	}
-	if _, err := outbox.Enqueue(ctx, tx, "social.unfollowed.v1", evt); err != nil {
-		return err
+	if err := events.Emit(ctx, tx, &events.Unfollowed{
+		FollowerID:   followerID,
+		FolloweeKind: followeeKind,
+		FolloweeID:   followeeID,
+	}); err != nil {
+		return fmt.Errorf("emit: %w", err)
 	}
 	return tx.Commit(ctx)
 }

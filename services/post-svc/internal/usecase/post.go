@@ -15,7 +15,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"go.uber.org/zap"
 
-	"github.com/kenny0302/plaza/pkg/outbox"
+	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/services/post-svc/internal/domain"
 )
 
@@ -41,25 +41,6 @@ func NewService(repo PostRepo, pool *pgxpool.Pool, baseURL string, log *zap.Logg
 	return &Service{repo: repo, pool: pool, baseURL: baseURL, log: log}
 }
 
-// PostCreatedEvent is the canonical NATS payload for post.created.v1.
-type PostCreatedEvent struct {
-	SchemaVersion string         `json:"schema_version"`
-	EventID       string         `json:"event_id"`
-	OccurredAt    time.Time      `json:"occurred_at"`
-	Post          PostEventBody  `json:"post"`
-}
-
-type PostEventBody struct {
-	ID         int64      `json:"id"`
-	ActivityID string     `json:"activity_id"`
-	ActorKind  string     `json:"actor_kind"`
-	ActorID    int64      `json:"actor_id"`
-	Content    string     `json:"content"`
-	Visibility string     `json:"visibility"`
-	ReplyToID  *int64     `json:"reply_to_id,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-}
-
 // CreatePost validates input, generates a ULID-based activity ID, persists
 // the post + outbox event in one tx, and returns the saved post.
 func (s *Service) CreatePost(ctx context.Context, actorID int64, content, visibility string, replyToID *int64) (domain.Post, error) {
@@ -83,11 +64,9 @@ func (s *Service) CreatePost(ctx context.Context, actorID int64, content, visibi
 		return domain.Post{}, fmt.Errorf("repo create: %w", err)
 	}
 
-	evt := PostCreatedEvent{
-		SchemaVersion: "1.0",
-		EventID:       ulid.Make().String(),
-		OccurredAt:    now,
-		Post: PostEventBody{
+	if err := events.Emit(ctx, tx, &events.PostCreated{
+		Envelope: events.Envelope{OccurredAt: now},
+		Post: events.Post{
 			ID:         saved.ID,
 			ActivityID: saved.ActivityID,
 			ActorKind:  saved.ActorKind,
@@ -97,9 +76,8 @@ func (s *Service) CreatePost(ctx context.Context, actorID int64, content, visibi
 			ReplyToID:  saved.ReplyToID,
 			CreatedAt:  saved.CreatedAt,
 		},
-	}
-	if _, err := outbox.Enqueue(ctx, tx, "post.created.v1", evt); err != nil {
-		return domain.Post{}, fmt.Errorf("enqueue: %w", err)
+	}); err != nil {
+		return domain.Post{}, fmt.Errorf("emit: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

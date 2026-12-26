@@ -2,22 +2,18 @@ package main
 
 import (
 	"context"
-	"os/signal"
-	"sync"
-	"syscall"
+	"fmt"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
-	"go.uber.org/zap"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	socialv1 "github.com/kenny0302/plaza/gen/plaza/social/v1"
 	"github.com/kenny0302/plaza/pkg/config"
+	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/pkg/grpcsrv"
-	"github.com/kenny0302/plaza/pkg/logger"
+	"github.com/kenny0302/plaza/pkg/lifecycle"
 	"github.com/kenny0302/plaza/pkg/natsbus"
-	"github.com/kenny0302/plaza/pkg/outbox"
 	"github.com/kenny0302/plaza/pkg/pgxdb"
-	"github.com/kenny0302/plaza/pkg/tracer"
 	grpcsvc "github.com/kenny0302/plaza/services/social-svc/internal/adapter/inbound/grpcsvc"
 	"github.com/kenny0302/plaza/services/social-svc/internal/adapter/outbound/repo"
 	socialcfg "github.com/kenny0302/plaza/services/social-svc/internal/config"
@@ -27,64 +23,34 @@ import (
 const serviceName = "social-svc"
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
 	cfg := config.MustLoad[socialcfg.Config]("PLAZA")
-	lg := logger.New(serviceName, cfg.LogLevel)
-	defer func() { _ = lg.Sync() }()
-
-	shutdownTracer, err := tracer.Init(ctx, tracer.Config{
-		ServiceName: serviceName, ServiceVersion: "0.1.0",
-		Environment: cfg.Environment, Endpoint: cfg.OTELEndpoint, SampleRatio: cfg.OTELSample,
-	})
-	if err != nil {
-		lg.Fatal("tracer", zap.Error(err))
-	}
-	defer func() {
-		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdownTracer(c)
-	}()
-
-	pool, err := pgxdb.New(ctx, pgxdb.Config{DSN: cfg.PGDSN, MaxConns: 10})
-	if err != nil {
-		lg.Fatal("pg", zap.Error(err))
-	}
-	defer pool.Close()
-
-	nc, js, err := natsbus.Connect(natsbus.Config{URL: cfg.NATSURL, Name: serviceName, Timeout: 5 * time.Second})
-	if err != nil {
-		lg.Fatal("nats", zap.Error(err))
-	}
-	defer nc.Close()
-	if _, err := natsbus.EnsureStream(ctx, js, jetstream.StreamConfig{
-		Name:     "PLAZA_EVENTS",
-		Subjects: []string{"post.>", "social.>"},
-		Storage:  jetstream.FileStorage,
-		MaxAge:   7 * 24 * time.Hour,
-	}); err != nil {
-		lg.Fatal("ensure stream", zap.Error(err))
-	}
-
-	followRepo := repo.New(pool)
-	svc := usecase.NewService(followRepo, pool, cfg.BaseURL, lg)
-
-	server, hs := grpcsrv.New(grpcsrv.Config{EnableReflection: cfg.Environment != "prod"})
-	socialv1.RegisterSocialServiceServer(server, grpcsvc.New(svc))
-	hs.SetServingStatus(serviceName, 1)
-
-	relay := outbox.NewRelay(pool, js, lg)
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); _ = relay.Run(ctx) }()
-	go func() {
-		defer wg.Done()
-		if err := grpcsrv.Serve(ctx, server, lg, cfg.GRPCAddr); err != nil && err != context.Canceled {
-			lg.Error("grpc serve", zap.Error(err))
-			cancel()
+	lifecycle.Run(serviceName, cfg.Env, func(ctx context.Context, app *lifecycle.App) error {
+		pool, err := pgxdb.New(ctx, pgxdb.Config{DSN: cfg.PGDSN, MaxConns: 10})
+		if err != nil {
+			return fmt.Errorf("pg: %w", err)
 		}
-	}()
-	wg.Wait()
+		app.Defer("pg", pool.Close)
+
+		nc, js, err := natsbus.Connect(natsbus.Config{URL: cfg.NATSURL, Name: serviceName, Timeout: 5 * time.Second})
+		if err != nil {
+			return fmt.Errorf("nats: %w", err)
+		}
+		app.Defer("nats", nc.Close)
+		if err := events.EnsureStreams(ctx, js); err != nil {
+			return err
+		}
+
+		followRepo := repo.New(pool)
+		svc := usecase.NewService(followRepo, pool, cfg.BaseURL, app.Log)
+
+		server, hs := grpcsrv.New(grpcsrv.Config{EnableReflection: !cfg.IsProd()})
+		socialv1.RegisterSocialServiceServer(server, grpcsvc.New(svc))
+		hs.SetServingStatus(serviceName, healthv1.HealthCheckResponse_SERVING)
+
+		app.Go("outbox relay", events.NewRelay(pool, js, app.Log).Run)
+		app.Go("grpc", func(ctx context.Context) error {
+			return grpcsrv.Serve(ctx, server, app.Log, cfg.GRPCAddr)
+		})
+		return nil
+	})
 }

@@ -9,22 +9,18 @@ package main
 
 import (
 	"context"
-	"os/signal"
-	"sync"
-	"syscall"
+	"fmt"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
-	"go.uber.org/zap"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	postv1 "github.com/kenny0302/plaza/gen/plaza/post/v1"
 	"github.com/kenny0302/plaza/pkg/config"
+	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/pkg/grpcsrv"
-	"github.com/kenny0302/plaza/pkg/logger"
+	"github.com/kenny0302/plaza/pkg/lifecycle"
 	"github.com/kenny0302/plaza/pkg/natsbus"
-	"github.com/kenny0302/plaza/pkg/outbox"
 	"github.com/kenny0302/plaza/pkg/pgxdb"
-	"github.com/kenny0302/plaza/pkg/tracer"
 	grpcsvc "github.com/kenny0302/plaza/services/post-svc/internal/adapter/inbound/grpcsvc"
 	"github.com/kenny0302/plaza/services/post-svc/internal/adapter/outbound/repo"
 	postcfg "github.com/kenny0302/plaza/services/post-svc/internal/config"
@@ -34,80 +30,35 @@ import (
 const serviceName = "post-svc"
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
 	cfg := config.MustLoad[postcfg.Config]("PLAZA")
-	lg := logger.New(serviceName, cfg.LogLevel)
-	defer func() { _ = lg.Sync() }()
+	lifecycle.Run(serviceName, cfg.Env, func(ctx context.Context, app *lifecycle.App) error {
+		pool, err := pgxdb.New(ctx, pgxdb.Config{DSN: cfg.PGDSN, MaxConns: 20, MinConns: 2})
+		if err != nil {
+			return fmt.Errorf("pg: %w", err)
+		}
+		app.Defer("pg", pool.Close)
 
-	shutdownTracer, err := tracer.Init(ctx, tracer.Config{
-		ServiceName:    serviceName,
-		ServiceVersion: "0.1.0",
-		Environment:    cfg.Environment,
-		Endpoint:       cfg.OTELEndpoint,
-		SampleRatio:    cfg.OTELSample,
+		nc, js, err := natsbus.Connect(natsbus.Config{URL: cfg.NATSURL, Name: serviceName, Timeout: 5 * time.Second})
+		if err != nil {
+			return fmt.Errorf("nats: %w", err)
+		}
+		app.Defer("nats", nc.Close)
+		if err := events.EnsureStreams(ctx, js); err != nil {
+			return err
+		}
+
+		// Wire the use case.
+		postRepo := repo.NewPostRepo(pool)
+		svc := usecase.NewService(postRepo, pool, cfg.BaseURL, app.Log)
+
+		server, hs := grpcsrv.New(grpcsrv.Config{EnableReflection: !cfg.IsProd()})
+		postv1.RegisterPostServiceServer(server, grpcsvc.New(svc))
+		hs.SetServingStatus(serviceName, healthv1.HealthCheckResponse_SERVING)
+
+		app.Go("outbox relay", events.NewRelay(pool, js, app.Log).Run)
+		app.Go("grpc", func(ctx context.Context) error {
+			return grpcsrv.Serve(ctx, server, app.Log, cfg.GRPCAddr)
+		})
+		return nil
 	})
-	if err != nil {
-		lg.Fatal("init tracer", zap.Error(err))
-	}
-	defer func() {
-		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdownTracer(c)
-	}()
-
-	pool, err := pgxdb.New(ctx, pgxdb.Config{DSN: cfg.PGDSN, MaxConns: 20, MinConns: 2})
-	if err != nil {
-		lg.Fatal("pg", zap.Error(err))
-	}
-	defer pool.Close()
-
-	nc, js, err := natsbus.Connect(natsbus.Config{URL: cfg.NATSURL, Name: serviceName, Timeout: 5 * time.Second})
-	if err != nil {
-		lg.Fatal("nats", zap.Error(err))
-	}
-	defer nc.Close()
-
-	if _, err := natsbus.EnsureStream(ctx, js, jetstream.StreamConfig{
-		Name:        "PLAZA_EVENTS",
-		Description: "Plaza domain events",
-		Subjects:    []string{"post.>", "social.>"},
-		Retention:   jetstream.LimitsPolicy,
-		Storage:     jetstream.FileStorage,
-		MaxAge:      7 * 24 * time.Hour,
-		Replicas:    1,
-	}); err != nil {
-		lg.Fatal("ensure stream", zap.Error(err))
-	}
-
-	// Wire the use case.
-	postRepo := repo.NewPostRepo(pool)
-	svc := usecase.NewService(postRepo, pool, cfg.BaseURL, lg)
-
-	server, hs := grpcsrv.New(grpcsrv.Config{EnableReflection: cfg.Environment != "prod"})
-	postv1.RegisterPostServiceServer(server, grpcsvc.New(svc))
-	hs.SetServingStatus(serviceName, 1)
-
-	relay := outbox.NewRelay(pool, js, lg)
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if err := relay.Run(ctx); err != nil && err != context.Canceled {
-			lg.Error("relay", zap.Error(err))
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if err := grpcsrv.Serve(ctx, server, lg, cfg.GRPCAddr); err != nil && err != context.Canceled {
-			lg.Error("grpc serve", zap.Error(err))
-			cancel()
-		}
-	}()
-
-	<-ctx.Done()
-	lg.Info("shutting down")
-	wg.Wait()
 }
