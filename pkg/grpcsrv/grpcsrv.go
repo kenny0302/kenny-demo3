@@ -1,6 +1,6 @@
 // Package grpcsrv standardises gRPC server setup across Plaza services.
 // Provides: OTel instrumentation, health endpoint, reflection (dev only),
-// graceful shutdown helper.
+// and serving with graceful shutdown.
 package grpcsrv
 
 import (
@@ -19,7 +19,7 @@ import (
 )
 
 type Config struct {
-	Addr            string
+	Addr             string
 	EnableReflection bool
 }
 
@@ -43,7 +43,9 @@ func New(cfg Config) (*grpc.Server, *health.Server) {
 	return s, hs
 }
 
-// Serve starts listening on cfg.Addr. Blocks until s.GracefulStop or ctx.Done.
+// Serve listens on addr and serves until ctx is cancelled, then stops
+// gracefully (forcing after 10 seconds) and returns nil. It returns an error
+// only if listening or serving fails.
 func Serve(ctx context.Context, s *grpc.Server, log *zap.Logger, addr string) error {
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -68,7 +70,7 @@ func Serve(ctx context.Context, s *grpc.Server, log *zap.Logger, addr string) er
 			log.Warn("graceful stop timed out — forcing")
 			s.Stop()
 		}
-		return ctx.Err()
+		return nil
 	case err := <-errCh:
 		return err
 	}
