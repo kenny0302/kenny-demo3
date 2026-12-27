@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // Config controls tracer setup. Sensible defaults: SampleRatio=1.0 for dev,
@@ -50,12 +50,7 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 		return nil, fmt.Errorf("otlp exporter: %w", err)
 	}
 
-	res, err := resource.Merge(resource.Default(), resource.NewWithAttributes(
-		semconv.SchemaURL,
-		semconv.ServiceName(cfg.ServiceName),
-		semconv.ServiceVersion(cfg.ServiceVersion),
-		semconv.DeploymentEnvironment(cfg.Environment),
-	))
+	res, err := newResource(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("resource: %w", err)
 	}
@@ -77,6 +72,18 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 	))
 
 	return tp.Shutdown, nil
+}
+
+// newResource describes this service to the tracing backend, on top of what
+// the SDK detects by itself. The attributes carry no schema URL of their own
+// and take the SDK's: naming one here made Init fail as soon as the SDK moved
+// to a newer schema, which every SDK upgrade can do.
+func newResource(cfg Config) (*resource.Resource, error) {
+	return resource.Merge(resource.Default(), resource.NewSchemaless(
+		semconv.ServiceName(cfg.ServiceName),
+		semconv.ServiceVersion(cfg.ServiceVersion),
+		semconv.DeploymentEnvironmentNameKey.String(cfg.Environment),
+	))
 }
 
 func noop(context.Context) error { return nil }
