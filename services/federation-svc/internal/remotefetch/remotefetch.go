@@ -119,7 +119,7 @@ func (f *Fetcher) Actor(ctx context.Context, actorURI string) (repo.RemoteActor,
 	if err := f.opts.Egress.CheckURL(actorURI); err != nil {
 		return repo.RemoteActor{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, actorURI, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, actorURI, http.NoBody)
 	if err != nil {
 		return repo.RemoteActor{}, fmt.Errorf("actor request: %w", err)
 	}

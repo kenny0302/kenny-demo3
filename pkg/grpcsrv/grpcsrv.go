@@ -26,7 +26,7 @@ type Config struct {
 // New builds an unstarted *grpc.Server with OTel + health + (optional)
 // reflection. Register your service implementations on the returned server,
 // then call Serve.
-func New(cfg Config) (*grpc.Server, *health.Server) {
+func New(cfg Config) (server *grpc.Server, healthServer *health.Server) {
 	s := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.KeepaliveParams(keepalive.ServerParameters{

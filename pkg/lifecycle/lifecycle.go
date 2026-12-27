@@ -76,8 +76,8 @@ func (a *App) Go(name string, run func(ctx context.Context) error) {
 // Defer registers a release function for a resource opened during setup. The
 // functions run newest first, after every process has returned, and also when
 // setup fails.
-func (a *App) Defer(name string, close func()) {
-	a.closes = append(a.closes, closer{name: name, close: close})
+func (a *App) Defer(name string, release func()) {
+	a.closes = append(a.closes, closer{name: name, close: release})
 }
 
 // Run is the body of main for the binary called name. It returns only by

@@ -106,7 +106,7 @@ func (s *Service) Unfollow(ctx context.Context, followerID int64, followeeKind s
 	return tx.Commit(ctx)
 }
 
-func (s *Service) IsFollowing(ctx context.Context, followerID int64, followeeKind string, followeeID int64) (bool, string, error) {
+func (s *Service) IsFollowing(ctx context.Context, followerID int64, followeeKind string, followeeID int64) (following bool, state string, err error) {
 	if !domain.ValidKind(followeeKind) {
 		return false, "", domain.ErrInvalidKind
 	}

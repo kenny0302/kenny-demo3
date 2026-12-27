@@ -2,6 +2,7 @@ package delivery_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -385,7 +386,7 @@ func TestRunWaitsForInFlightDeliveries(t *testing.T) {
 	close(release)
 	select {
 	case err := <-returned:
-		if err != context.Canceled {
+		if !errors.Is(err, context.Canceled) {
 			t.Errorf("Run = %v, want context.Canceled", err)
 		}
 	case <-time.After(10 * time.Second):

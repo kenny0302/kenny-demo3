@@ -66,9 +66,8 @@ func (r *FollowRepo) DeleteInTx(ctx context.Context, tx pgx.Tx, followerKind str
 	return nil
 }
 
-func (r *FollowRepo) IsFollowing(ctx context.Context, followerID int64, followeeKind string, followeeID int64) (bool, string, error) {
-	var state string
-	err := r.pool.QueryRow(ctx, `
+func (r *FollowRepo) IsFollowing(ctx context.Context, followerID int64, followeeKind string, followeeID int64) (following bool, state string, err error) {
+	err = r.pool.QueryRow(ctx, `
 		SELECT state FROM follows
 		 WHERE follower_kind='local' AND follower_id=$1
 		   AND followee_kind=$2 AND followee_id=$3`,

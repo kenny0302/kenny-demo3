@@ -1,46 +1,58 @@
+version: "2"
 run:
-  timeout: 5m
   tests: true
-
 linters:
-  disable-all: true
+  default: none
   enable:
+    - bodyclose
+    - copyloopvar
     - errcheck
+    - errorlint
+    - gocritic
     - govet
     - ineffassign
+    - misspell
+    - nilerr
+    - prealloc
+    - revive
     - staticcheck
     - unused
-    - gosimple
-    - bodyclose
-    - gocritic
-    - revive
-    - misspell
-    - prealloc
-    - errorlint
-    - nilerr
-    - copyloopvar
-
-linters-settings:
-  revive:
+  settings:
+    gocritic:
+      enabled-tags:
+        - performance
+        - style
+      settings:
+        # The defaults (80 and 128 bytes) flag every domain event and row
+        # struct here. Those are passed by value on purpose; keep the checks
+        # for values that are actually large.
+        hugeParam:
+          sizeThreshold: 512
+        rangeValCopy:
+          sizeThreshold: 512
+    revive:
+      rules:
+        - name: var-naming
+        - name: indent-error-flow
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: exported
+          arguments:
+            - checkPrivateReceivers
+            - disableStutteringCheck
+        - name: unused-parameter
+          disabled: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
     rules:
-      - name: var-naming
-      - name: indent-error-flow
-      - name: error-return
-      - name: error-strings
-      - name: error-naming
-      - name: exported
-        arguments: [ "checkPrivateReceivers", "disableStutteringCheck" ]
-      - name: unused-parameter
-        disabled: true
-  gocritic:
-    enabled-tags:
-      - performance
-      - style
-
-issues:
-  exclude-rules:
-    - path: _test\.go
-      linters:
-        - errcheck
-        - gocritic
-        - revive
+      - linters:
+          - errcheck
+          - gocritic
+          - revive
+        path: _test\.go

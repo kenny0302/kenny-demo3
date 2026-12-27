@@ -82,7 +82,6 @@ func main() {
 
 		router := chi.NewRouter()
 		router.Use(chimw.RequestID)
-		router.Use(chimw.RealIP)
 		router.Use(chimw.Recoverer)
 		router.Get("/.well-known/webfinger", actorH.WebFinger)
 		router.Get("/users/{name}", actorH.Actor)

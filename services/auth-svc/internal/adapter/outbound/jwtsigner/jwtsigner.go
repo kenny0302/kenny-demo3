@@ -43,7 +43,7 @@ func New(secret, issuer string, accessTTL, refreshTTL time.Duration, rc *redis.C
 }
 
 // IssuePair issues access + refresh tokens for the given account.
-func (s *Signer) IssuePair(accountID int64, username string) (access string, refresh string, err error) {
+func (s *Signer) IssuePair(accountID int64, username string) (access, refresh string, err error) {
 	now := time.Now()
 	access, err = s.issue(accountID, username, "access", s.accessTTL, now)
 	if err != nil {

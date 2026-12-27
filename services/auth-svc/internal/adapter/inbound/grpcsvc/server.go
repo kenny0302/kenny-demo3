@@ -64,7 +64,9 @@ func (s *Server) Refresh(ctx context.Context, req *authv1.RefreshRequest) (*auth
 func (s *Server) Introspect(ctx context.Context, req *authv1.IntrospectRequest) (*authv1.IntrospectResponse, error) {
 	claims, err := s.svc.Introspect(ctx, req.GetAccessToken())
 	if err != nil {
-		return &authv1.IntrospectResponse{Active: false}, nil
+		// A token that does not parse or verify is an inactive token, not a
+		// failed call.
+		return &authv1.IntrospectResponse{Active: false}, nil //nolint:nilerr // see above
 	}
 	return &authv1.IntrospectResponse{
 		Active:    true,

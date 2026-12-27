@@ -141,7 +141,7 @@ func Verify(req *http.Request, body []byte, resolve func(keyID string) (string, 
 	headers := strings.Fields(strings.ToLower(params["headers"]))
 	sigB64 := params["signature"]
 	if keyID == "" || alg == "" || len(headers) == 0 || sigB64 == "" {
-		return errors.New("Signature header missing fields")
+		return errors.New("signature header missing fields")
 	}
 	if alg != "rsa-sha256" && alg != "hs2019" {
 		return fmt.Errorf("unsupported algorithm %q", alg)
@@ -173,7 +173,7 @@ func Verify(req *http.Request, body []byte, resolve func(keyID string) (string, 
 		return fmt.Errorf("parse Date: %w", err)
 	}
 	if delta := opts.Now().Sub(t); delta > opts.MaxClockSkew || delta < -opts.MaxClockSkew {
-		return fmt.Errorf("Date out of window: %v", delta)
+		return fmt.Errorf("date header out of window: %v", delta)
 	}
 
 	if needDigest {
@@ -271,7 +271,7 @@ func buildSigningString(req *http.Request, headers []string) (string, error) {
 		case "host":
 			lines = append(lines, "host: "+requestHost(req))
 		default:
-			v := req.Header.Get(http.CanonicalHeaderKey(h))
+			v := req.Header.Get(h)
 			if v == "" {
 				return "", fmt.Errorf("missing header %q in signing string", h)
 			}
@@ -319,7 +319,7 @@ func verifyDigest(digestHeader string, body []byte) error {
 func parseSignatureHeader(s string) (map[string]string, error) {
 	out := make(map[string]string)
 	// Simple state machine: key=value,key="value with spaces",...
-	for len(s) > 0 {
+	for s != "" {
 		s = strings.TrimLeft(s, " ,")
 		eq := strings.Index(s, "=")
 		if eq < 0 {
