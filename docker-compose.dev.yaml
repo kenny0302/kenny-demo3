@@ -66,7 +66,8 @@ services:
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
     ports:
-      - "9090:9090"
+      # Host port 9099: auth-svc listens on :9090 when run from the README.
+      - "9099:9090"
 
   grafana:
     image: grafana/grafana:13.4.1

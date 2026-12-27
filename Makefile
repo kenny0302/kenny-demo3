@@ -19,7 +19,7 @@ help:
 	@echo "  migrate-down    — roll back last migration"
 	@echo "  migrate-status  — show migration state"
 	@echo
-	@echo "UIs after 'make up': Grafana :3000  Jaeger :16686  Prom :9090"
+	@echo "UIs after 'make up': Grafana :3000  Jaeger :16686  Prom :9099"
 
 up:
 	$(DC) up -d

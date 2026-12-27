@@ -53,7 +53,7 @@ make smoke
 | --- | --- |
 | Grafana | http://localhost:3000 |
 | Jaeger | http://localhost:16686 |
-| Prometheus | http://localhost:9090 |
+| Prometheus | http://localhost:9099 |
 | NATS monitor | http://localhost:8222 |
 
 ## Running the full stack locally
