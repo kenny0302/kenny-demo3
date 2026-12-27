@@ -1123,7 +1123,7 @@ Grafana 上一個 dashboard：每行一個 SLI，左圖當前狀態、右圖 28-
 
 | 層 | 選擇 |
 | --- | --- |
-| 語言 | Go 1.22+ |
+| 語言 | Go 1.27+ |
 | HTTP 框架 | net/http + chi (router) |
 | gRPC | google.golang.org/grpc + protobuf |
 | ORM / SQL | sqlc + pgx |

@@ -4,7 +4,7 @@
 #
 # Stage 1: build a static binary from ./services/${SERVICE}.
 # Stage 2: copy to distroless (no shell, no libc surprises).
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 ARG SERVICE
 WORKDIR /src
 
@@ -19,7 +19,7 @@ RUN test -n "$SERVICE" && \
         -o /out/app ./services/${SERVICE}/cmd/${SERVICE}
 
 # Stage 2: minimal runtime.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/app /app
 USER nonroot:nonroot
 ENTRYPOINT ["/app"]
