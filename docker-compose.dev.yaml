@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: plaza
       POSTGRES_PASSWORD: plaza
@@ -8,14 +8,19 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # Postgres 18+ images keep data under /var/lib/postgresql/<major>/docker,
+      # so the volume mounts one level up. A pgdata volume created by the old
+      # postgres:16 service is not read by this one: dump it first if you need
+      # the data, then drop the dev volumes with
+      # `docker compose -f docker-compose.dev.yaml down -v` before `make up`.
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U plaza"]
       interval: 5s
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
@@ -27,7 +32,7 @@ services:
       retries: 10
 
   nats:
-    image: nats:2.10-alpine
+    image: nats:2.15-alpine
     command: ["--jetstream", "--store_dir=/data", "--http_port=8222"]
     ports:
       - "4222:4222"
@@ -36,14 +41,14 @@ services:
       - natsdata:/data
 
   jaeger:
-    image: jaegertracing/all-in-one:1.62
+    image: jaegertracing/all-in-one:1.76.0
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
       - "16686:16686"
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.105.0
+    image: otel/opentelemetry-collector-contrib:0.167.0
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./deploy/observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
@@ -55,7 +60,7 @@ services:
       - jaeger
 
   prometheus:
-    image: prom/prometheus:v2.55.0
+    image: prom/prometheus:v3.17.0
     volumes:
       - ./deploy/observability/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
     command:
@@ -64,7 +69,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:11.2.0
+    image: grafana/grafana:13.4.1
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin

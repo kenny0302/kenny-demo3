@@ -11,7 +11,7 @@
 | Plaza version (git SHA) | |
 | PG | 16.x, `t3.medium` |
 | Redis | 7.x, `cache.t4g.small` |
-| NATS | 2.10.x, JetStream file storage |
+| NATS | 2.15.x, JetStream file storage |
 | api-gateway / post-svc / timeline-svc / etc replicas | |
 | k6 runner | local / loadrunner pod |
 
