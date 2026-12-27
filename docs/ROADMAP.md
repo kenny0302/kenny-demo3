@@ -23,7 +23,7 @@ infrastructure rather than code, and are easy follow-ups.
 
 | M | Code | Tests | Docs |
 | --- | --- | --- | --- |
-| M0 | pkg/{config,logger,tracer,pgxdb,rediscli,natsbus} · cmd/smoketest · migrations · docker-compose | smoke via `make smoke` | README quick-start |
+| M0 | pkg/{config,logger,telemetry,pgxdb,rediscli,natsbus} · cmd/smoketest · migrations · docker-compose | smoke via `make smoke` | README quick-start |
 | M1 | proto/{auth,post}.v1 · services/{auth,post,api-gateway}-svc · pkg/{outbox,grpcsrv,grpccli} | go build / go vet | ADR-001 (NATS) |
 | M2 | proto/{social,timeline}.v1 · services/{social,timeline}-svc · timeline-svc NATS consumer + redisrepo | go build | SDD §5.4 (Push fanout) |
 | M3 | pkg/{httpsig,apub} · services/federation-svc · delivery worker · enqueuer | **httpsig unit tests pass** | ADR-007 (shared DB) |

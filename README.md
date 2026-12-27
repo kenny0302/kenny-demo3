@@ -56,6 +56,18 @@ make smoke
 | Prometheus | http://localhost:9099 |
 | NATS monitor | http://localhost:8222 |
 
+每個服務會把 trace 和 metrics 經 OTLP 送到 OTel Collector；Prometheus 從 collector 抓取，`job` 標籤就是服務名稱。可用的指標：
+
+| 指標 | 來源 |
+| --- | --- |
+| `rpc_server_call_duration_seconds`、`rpc_client_call_duration_seconds` | 所有 gRPC server / client |
+| `http_server_request_duration_seconds`（含 `http_route`，例如 `/api/v1/users/{id}/follow`） | api-gateway、federation-svc |
+| `pgxpool_*` | Postgres 連線池 |
+| `db_client_connections_*` | Redis 連線池 |
+| `go_*` | Go runtime（goroutine、記憶體、GC） |
+
+例：`histogram_quantile(0.95, sum by (le, http_route) (rate(http_server_request_duration_seconds_bucket{job="api-gateway"}[5m])))`
+
 ## Running the full stack locally
 
 ```bash
@@ -110,7 +122,7 @@ k6 run -e BASE_URL=http://localhost:8080 test/k6/smoke.js
 │   ├── pgxdb/  rediscli/  natsbus/ ── client connections w/ tracing + ping-on-startup
 │   ├── config/                     ── envconfig generic loader
 │   ├── logger/                     ── zap + auto trace_id injection
-│   └── tracer/                     ── OTel SDK setup
+│   └── telemetry/                  ── OTel traces + metrics over OTLP, HTTP route labels (tested)
 ├── services/
 │   ├── api-gateway/                ── REST, JWT middleware, gRPC fan-out, Google OAuth
 │   ├── auth-svc/                   ── OAuth → JWT, RSA actor keygen, Redis revocation

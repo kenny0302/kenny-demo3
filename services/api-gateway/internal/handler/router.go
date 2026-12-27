@@ -6,8 +6,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/kenny0302/plaza/pkg/telemetry"
 	"github.com/kenny0302/plaza/services/api-gateway/internal/middleware"
 )
 
@@ -58,11 +58,7 @@ func NewRouter(d Deps) http.Handler {
 		})
 	})
 
-	return otelhttp.NewHandler(r, "api-gateway",
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + r.URL.Path
-		}),
-	)
+	return telemetry.HTTPHandler("api-gateway", r)
 }
 
 func meHandler(w http.ResponseWriter, r *http.Request) {

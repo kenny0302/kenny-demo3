@@ -1036,7 +1036,7 @@ Grafana 上一個 dashboard：每行一個 SLI，左圖當前狀態、右圖 28-
 
 - [ ] Repo skeleton + Go module + lint/test CI
 - [ ] docker-compose：PG、Redis、NATS、本地 OTel Collector
-- [ ] 共用 lib：logger、tracer、config loader、PG client、Redis client、NATS client
+- [ ] 共用 lib：logger、telemetry、config loader、PG client、Redis client、NATS client
 - [ ] sqlc 設定 + 第一個 migration
 - [ ] Makefile（`make up` / `make test` / `make lint`）
 
@@ -1165,7 +1165,7 @@ plaza/
 │   └── notification-svc/
 ├── pkg/                             ← 跨服務共用 lib
 │   ├── logger/                      ← zap + 自動注入 trace_id
-│   ├── tracer/                      ← OTel SDK 啟動
+│   ├── telemetry/                   ← OTel traces + metrics 啟動
 │   ├── config/                      ← envconfig 泛型 loader
 │   ├── pgxdb/                       ← pgxpool + otelpgx
 │   ├── rediscli/                    ← go-redis + OTel instrumentation

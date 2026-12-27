@@ -22,7 +22,7 @@ import (
 	"github.com/kenny0302/plaza/pkg/natsbus"
 	"github.com/kenny0302/plaza/pkg/pgxdb"
 	"github.com/kenny0302/plaza/pkg/rediscli"
-	"github.com/kenny0302/plaza/pkg/tracer"
+	"github.com/kenny0302/plaza/pkg/telemetry"
 )
 
 type smokeConfig struct {
@@ -51,7 +51,7 @@ func main() {
 		zap.String("otel_endpoint", cfg.OTELEndpoint),
 	)
 
-	shutdownTracer, err := tracer.Init(ctx, tracer.Config{
+	shutdownTelemetry, err := telemetry.Init(ctx, telemetry.Config{
 		ServiceName:    serviceName,
 		ServiceVersion: "0.1.0",
 		Environment:    cfg.Environment,
@@ -59,14 +59,14 @@ func main() {
 		SampleRatio:    cfg.OTELSample,
 	})
 	if err != nil {
-		lg.Fatal("init tracer", zap.Error(err))
+		lg.Fatal("init telemetry", zap.Error(err))
 	}
 	defer func() {
 		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
-		_ = shutdownTracer(shutdownCtx)
+		_ = shutdownTelemetry(shutdownCtx)
 	}()
-	lg.Info("tracer ok")
+	lg.Info("telemetry ok")
 
 	pool, err := pgxdb.New(ctx, pgxdb.Config{DSN: cfg.PGDSN, MaxConns: 5, MinConns: 1})
 	if err != nil {

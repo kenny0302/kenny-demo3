@@ -4,7 +4,8 @@
 // opens resources, registering how to release them with Defer, and declares
 // the long-running processes with Go. Run owns the rest:
 //
-//   - the logger and the tracer, including flushing both on exit;
+//   - the logger and telemetry (traces and metrics), including flushing
+//     both on exit;
 //   - SIGINT/SIGTERM turning into context cancellation;
 //   - starting the processes once setup has succeeded;
 //   - stopping everything when one process stops, for any reason, so a binary
@@ -28,10 +29,10 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kenny0302/plaza/pkg/logger"
-	"github.com/kenny0302/plaza/pkg/tracer"
+	"github.com/kenny0302/plaza/pkg/telemetry"
 )
 
-// version is reported to the tracer as the service version.
+// version is reported in telemetry as the service version.
 const version = "0.1.0"
 
 // Env is the configuration every binary shares. Embed it in the service's
@@ -96,7 +97,7 @@ func Run(name string, env Env, setup func(ctx context.Context, app *App) error) 
 }
 
 func run(ctx context.Context, name string, env Env, log *zap.Logger, setup func(context.Context, *App) error) error {
-	shutdownTracer, err := tracer.Init(ctx, tracer.Config{
+	shutdownTelemetry, err := telemetry.Init(ctx, telemetry.Config{
 		ServiceName:    name,
 		ServiceVersion: version,
 		Environment:    env.Environment,
@@ -104,17 +105,17 @@ func run(ctx context.Context, name string, env Env, log *zap.Logger, setup func(
 		SampleRatio:    env.OTELSample,
 	})
 	if err != nil {
-		log.Error("init tracer", zap.Error(err))
+		log.Error("init telemetry", zap.Error(err))
 		return err
 	}
 
 	app := &App{Log: log}
-	app.Defer("tracer", func() {
+	app.Defer("telemetry", func() {
 		// The run context is already cancelled by now; flushing needs its own.
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := shutdownTracer(c); err != nil {
-			log.Warn("flush tracer", zap.Error(err))
+		if err := shutdownTelemetry(c); err != nil {
+			log.Warn("flush telemetry", zap.Error(err))
 		}
 	})
 

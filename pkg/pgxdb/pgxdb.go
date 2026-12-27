@@ -21,7 +21,8 @@ type Config struct {
 }
 
 // New parses the DSN, applies overrides, attaches the OTel tracer, opens the
-// pool, and verifies connectivity with a 5s ping. Caller owns Close().
+// pool, verifies connectivity with a 5s ping, and reports the pool's
+// statistics as metrics. Caller owns Close().
 func New(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.DSN == "" {
 		return nil, fmt.Errorf("pgxdb: empty DSN")
@@ -56,6 +57,10 @@ func New(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	if err := pool.Ping(pingCtx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("ping: %w", err)
+	}
+	if err := otelpgx.RecordStats(pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("pool metrics: %w", err)
 	}
 	return pool, nil
 }

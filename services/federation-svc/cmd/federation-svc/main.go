@@ -8,13 +8,13 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/kenny0302/plaza/pkg/config"
 	"github.com/kenny0302/plaza/pkg/events"
 	"github.com/kenny0302/plaza/pkg/lifecycle"
 	"github.com/kenny0302/plaza/pkg/natsbus"
 	"github.com/kenny0302/plaza/pkg/pgxdb"
+	"github.com/kenny0302/plaza/pkg/telemetry"
 	fedcfg "github.com/kenny0302/plaza/services/federation-svc/internal/config"
 	"github.com/kenny0302/plaza/services/federation-svc/internal/delivery"
 	"github.com/kenny0302/plaza/services/federation-svc/internal/egress"
@@ -92,12 +92,8 @@ func main() {
 		})
 
 		server := &http.Server{
-			Addr: cfg.HTTPAddr,
-			Handler: otelhttp.NewHandler(router, "federation-svc",
-				otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-					return r.Method + " " + r.URL.Path
-				}),
-			),
+			Addr:              cfg.HTTPAddr,
+			Handler:           telemetry.HTTPHandler("federation-svc", router),
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       120 * time.Second,
